@@ -697,6 +697,251 @@ def _project_lifecycle_cfd(issues, history, window_start):
     }
 
 
+def _linear_lifecycle_cfd(issues, issues_raw, window_start, now):
+    """Build a Cumulative Flow Diagram from Linear team workflow state transitions."""
+    if not issues or issues_raw.get("source") != "linear":
+        return None
+    ordered_names = [
+        state["name"] for state in (issues_raw.get("linear_states") or [])
+        if isinstance(state, dict) and isinstance(state.get("name"), str) and state["name"]
+    ]
+    intervals = {name: [] for name in ordered_names}
+    issue_spans = []
+    timeline_truncated = 0
+
+    for issue in issues:
+        created = _parse(issue.get("createdAt"))
+        if created is None or created > now:
+            continue
+        history = issue.get("linearHistory") or {}
+        if history.get("hasNextPage"):
+            timeline_truncated += 1
+            continue
+        transitions = []
+        for event in history.get("transitions") or []:
+            at = _parse(event.get("createdAt"))
+            to_state = event.get("toState")
+            if at is None or at > now or not to_state:
+                continue
+            transitions.append((at, event.get("fromState"), to_state))
+        transitions.sort(key=lambda item: item[0])
+
+        initial_stage = (
+            (transitions[0][1] or issue.get("linearState"))
+            if transitions
+            else issue.get("linearState")
+        )
+        changes = []
+        if initial_stage:
+            changes.append((created, initial_stage))
+        for at, _, to_state in transitions:
+            if at < created:
+                continue
+            changes.append((at, to_state))
+        if not changes:
+            continue
+
+        spans = []
+        for idx, (start, stage) in enumerate(changes):
+            end = changes[idx + 1][0] if idx + 1 < len(changes) else None
+            if not stage or (end is not None and (end <= window_start or end <= start)):
+                continue
+            intervals.setdefault(stage, []).append((start, end))
+            spans.append((start, end))
+        if spans:
+            issue_spans.append(spans)
+
+    if not issue_spans:
+        return None
+
+    first = max(window_start, min(spans[0][0] for spans in issue_spans))
+    days = (now.date() - first.date()).days
+    if days >= 28:
+        step = 7
+        midnight = datetime.datetime.combine(now.date(), datetime.time.min)
+        samples = [midnight - datetime.timedelta(days=offset - 1, seconds=1)
+                   for offset in range(days - days % step, 0, -step)] + [now]
+        labels = [at.date().isoformat() for at in samples]
+    elif days >= 1:
+        midnight = datetime.datetime.combine(now.date(), datetime.time.min)
+        samples = [midnight - datetime.timedelta(days=offset - 1, seconds=1)
+                   for offset in range(days, 0, -1)] + [now]
+        labels = [at.date().isoformat() for at in samples]
+    else:
+        span_seconds = max(0.0, (now - first).total_seconds())
+        if span_seconds < 60:
+            return None
+        steps = 6
+        samples = [first + datetime.timedelta(seconds=span_seconds * i / steps) for i in range(steps)] + [now]
+        labels = [at.strftime("%Y-%m-%d %H:%M") for at in samples]
+
+    series = {stage: count_intervals(spans, samples) for stage, spans in intervals.items() if spans}
+    series = {stage: counts for stage, counts in series.items() if any(counts)}
+    if not series or sum(any(counts) for counts in zip(*series.values())) < 2:
+        return None
+
+    observed = sum(any(count_intervals(spans, samples)) for spans in issue_spans)
+    team = issues_raw.get("linear_team") or {}
+    key = team.get("key") or "Linear"
+    name = team.get("name")
+    profile = f"{key} · {name}" if name and name.lower() != key.lower() else key
+    return {
+        "source": "linear",
+        "profile": profile,
+        "stages": list(series),
+        "points": [{"date": label, "counts": dict(zip(series, counts))}
+                   for label, counts in zip(labels, zip(*series.values()))],
+        "coverage": {
+            "issues": len(issues),
+            "with_workflow_signal": observed,
+            "timeline_truncated": timeline_truncated,
+        },
+    }
+
+
+_LINEAR_PRE_ACTIVE_TYPES = frozenset({"triage", "backlog", "unstarted"})
+_LINEAR_TERMINAL_TYPES = frozenset({"completed", "canceled"})
+_LINEAR_INACTIVE_TYPES = _LINEAR_PRE_ACTIVE_TYPES | _LINEAR_TERMINAL_TYPES
+
+
+def _is_linear_active_stage(stage, state_types):
+    return bool(stage) and state_types.get(stage) not in _LINEAR_INACTIVE_TYPES
+
+
+def _linear_state_changes(issue, state_types):
+    created = _parse(issue.get("createdAt"))
+    if created is None:
+        return [], False
+    history = issue.get("linearHistory") or {}
+    history_truncated = bool(history.get("hasNextPage"))
+    transitions = []
+    for item in history.get("transitions") or []:
+        if not isinstance(item, dict):
+            continue
+        for state_key, type_key in (("fromState", "fromType"), ("toState", "toType")):
+            if item.get(state_key) and item.get(type_key):
+                state_types.setdefault(item[state_key], item[type_key])
+        at = _parse(item.get("createdAt"))
+        if at and item.get("toState"):
+            transitions.append((at, item.get("fromState"), item["toState"]))
+    transitions.sort(key=lambda item: item[0])
+    initial_stage = (transitions[0][1] or issue.get("linearState")) if transitions else issue.get("linearState")
+    changes = [(created, initial_stage)] if (initial_stage and not history_truncated) else []
+    for at, _, to_state in transitions:
+        if at >= created and (not changes or changes[-1][1] != to_state):
+            changes.append((at, to_state))
+    return changes, history_truncated
+
+
+def _linear_active_start(issue, changes, state_types, *, history_truncated=False):
+    started_at = _parse(issue.get("startedAt"))
+    if history_truncated and started_at is not None:
+        return started_at
+    for at, stage in changes:
+        if _is_linear_active_stage(stage, state_types):
+            return at
+    return started_at
+
+
+def _compute_linear_work_item_aging(open_issues, closed_issues, issues_raw, now, modern_stats):
+    state_types = {}
+    aging_stages = []
+    for state in issues_raw.get("linear_states") or []:
+        if not isinstance(state, dict) or not state.get("name"):
+            continue
+        name, stype = state["name"], state.get("type")
+        if stype:
+            state_types[name] = stype
+        if stype not in _LINEAR_INACTIVE_TYPES and name not in aging_stages:
+            aging_stages.append(name)
+
+    all_issues = open_issues + closed_issues
+    for issue in all_issues:
+        if issue.get("linearState") and issue.get("linearStateType"):
+            state_types.setdefault(issue["linearState"], issue["linearStateType"])
+
+    open_ids = {id(issue) for issue in open_issues}
+    aging_items = []
+    stage_exit_ages = {stage: [] for stage in aging_stages}
+    completed_active_days = []
+
+    for issue in all_issues:
+        changes, history_truncated = _linear_state_changes(issue, state_types)
+        active_start = _linear_active_start(issue, changes, state_types, history_truncated=history_truncated)
+        if active_start is None:
+            continue
+
+        if id(issue) in open_ids and _is_linear_active_stage(issue.get("linearState"), state_types):
+            stage = issue["linearState"]
+            if stage not in aging_stages:
+                aging_stages.append(stage)
+                stage_exit_ages.setdefault(stage, [])
+            aging_item = {
+                "identifier": issue.get("identifier") or f"#{issue.get('number')}",
+                "number": issue.get("number"),
+                "title": issue.get("title", ""),
+                "stage": stage,
+                "age_days": round(elapsed(active_start, now, 86400.0), 2),
+            }
+            if issue.get("url"):
+                aging_item["url"] = issue["url"]
+            aging_items.append(aging_item)
+
+        last_exit_by_stage = {}
+        is_completed = issue.get("state") == "CLOSED" and state_types.get(issue.get("linearState")) != "canceled"
+        closed_at = _parse(issue.get("closedAt")) if is_completed else None
+        for idx, (_, stage) in enumerate(changes):
+            if not _is_linear_active_stage(stage, state_types):
+                continue
+            if idx + 1 < len(changes):
+                next_at, next_stage = changes[idx + 1]
+                next_type = state_types.get(next_stage)
+                if next_type == "canceled" or next_type in _LINEAR_PRE_ACTIVE_TYPES:
+                    continue
+                exit_at = next_at
+            else:
+                exit_at = closed_at
+            if exit_at and exit_at >= active_start:
+                last_exit_by_stage[stage] = elapsed(active_start, exit_at, 86400.0)
+
+        for stage, exit_days in last_exit_by_stage.items():
+            if stage not in stage_exit_ages:
+                stage_exit_ages[stage] = []
+                aging_stages.append(stage)
+            stage_exit_ages[stage].append(exit_days)
+        if closed_at and closed_at >= active_start:
+            completed_active_days.append(elapsed(active_start, closed_at, 86400.0))
+
+    if not aging_stages or not aging_items:
+        return None
+
+    stage_percentiles = []
+    for stage in aging_stages:
+        ages = stage_exit_ages.get(stage) or []
+        p50, p85 = percentiles(ages, (0.5, 0.85), method="upper-index") if ages else (None, None)
+        stage_percentiles.append({
+            "stage": stage,
+            "n": len(ages),
+            "p50_days": round(p50, 2) if p50 is not None else None,
+            "p85_days": round(p85, 2) if p85 is not None else None,
+        })
+
+    if completed_active_days:
+        overall_p50, overall_p85 = percentiles(completed_active_days, (0.5, 0.85), method="upper-index")
+        p50_days, p85_days = round(overall_p50, 2), round(overall_p85, 2)
+    else:
+        p50_days = p85_days = None
+
+    return {
+        "start_basis": "active_work",
+        "stages": aging_stages,
+        "items": aging_items,
+        "stage_percentiles": stage_percentiles,
+        "p50_days": p50_days,
+        "p85_days": p85_days,
+    }
+
+
 def _window_start(issues_raw, weekly_bins):
     start = weekly_bins[0]
     if issues_raw.get("closed_truncated"):
@@ -738,6 +983,7 @@ def compute_issue_metrics(issues_raw, weekly_bins, now, stale_days=STALE_DAYS, *
     open_issues = issues_raw.get("open") or []
     closed_issues = issues_raw.get("closed") or []
     rest = issues_raw.get("source") == "rest"
+    is_linear = issues_raw.get("source") == "linear"
     open_available = issues_raw.get("open_available", True)
     closed_available = issues_raw.get("closed_available", True)
     flow_available = open_available and closed_available
@@ -771,6 +1017,7 @@ def compute_issue_metrics(issues_raw, weekly_bins, now, stale_days=STALE_DAYS, *
         })
 
     modern_closed = [i for i, _, done in closed_rows if done and done >= window_start]
+    modern_stats = _cycle_stats(modern_closed)
 
     age_counts = {label: 0 for label, _, _ in AGE_BUCKETS}
     stale_items = []
@@ -782,15 +1029,20 @@ def compute_issue_metrics(issues_raw, weekly_bins, now, stale_days=STALE_DAYS, *
             if age_days >= low and (high is None or age_days < high):
                 age_counts[label] += 1
                 break
-        last = _parse(it.get("updatedAt")) if rest else _last_activity(it)
+        last = _parse(it.get("updatedAt")) if (rest or is_linear) else _last_activity(it)
         idle_days = elapsed(last, now, 86400.0) if last else age_days
         if idle_days > stale_days:
-            stale_items.append({
+            stale_entry = {
                 "number": it.get("number"),
                 "title": it.get("title", ""),
                 "age_days": age_days,
                 "days_since_activity": idle_days,
-            })
+            }
+            if it.get("identifier"):
+                stale_entry["identifier"] = it["identifier"]
+            if it.get("url"):
+                stale_entry["url"] = it["url"]
+            stale_items.append(stale_entry)
     stale_items.sort(key=lambda s: s["days_since_activity"], reverse=True)
 
     lifecycle_samples = [t for t in weekly_bins[1:] if t >= window_start and (history_start is None or t >= history_start)]
@@ -799,9 +1051,10 @@ def compute_issue_metrics(issues_raw, weekly_bins, now, stale_days=STALE_DAYS, *
         days = min(7, (now - start).days)
         lifecycle_samples = [now - datetime.timedelta(days=i) for i in range(days, -1, -1)]
     lifecycle_issues = open_issues + modern_closed
+    linear_cfd = _linear_lifecycle_cfd(lifecycle_issues, issues_raw, window_start, now) if (is_linear and flow_available) else None
     project_history = issues_raw.get("project_history") or {}
-    project_cfd = _project_lifecycle_cfd(lifecycle_issues, project_history, window_start)
-    project_status = project_history.get("status")
+    project_cfd = None if is_linear else _project_lifecycle_cfd(lifecycle_issues, project_history, window_start)
+    project_status = None if is_linear else project_history.get("status")
     if project_status == "available" and not project_cfd:
         project_status = "insufficient"
     factory_cfd = None
@@ -810,32 +1063,40 @@ def compute_issue_metrics(issues_raw, weekly_bins, now, stale_days=STALE_DAYS, *
         factory_comments_available is True
         or (factory_comments_available is None and _has_tessl_factory_comments(lifecycle_issues))
     )
-    if (not project_cfd and flow_available and not _workflow_label_stages(repo)
+    if (not is_linear and not project_cfd and flow_available and not _workflow_label_stages(repo)
             and factory_evidence_ready and _has_tessl_factory_signals(lifecycle_issues)):
         factory_cfd = _tessl_factory_lifecycle_cfd(lifecycle_issues, window_start, now, history_start)
+    work_item_aging = (
+        _compute_linear_work_item_aging(open_issues, modern_closed, issues_raw, now, modern_stats)
+        if (is_linear and open_available)
+        else None
+    )
     return {
         "sample_size": len(sampled),
         "open_available": open_available,
         "closed_available": closed_available,
-        "stale_basis": "updated" if rest else "comment",
+        "stale_basis": "updated" if (rest or is_linear) else "comment",
+        **({"source": "linear"} if is_linear else {}),
+        **({"linear_team": issues_raw.get("linear_team")} if is_linear and issues_raw.get("linear_team") else {}),
         "window_start": window_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "closed_truncated": bool(issues_raw.get("closed_truncated")),
         "open_truncated": bool(issues_raw.get("open_truncated")),
         "open_now": len(open_issues) if open_available else None,
         "cycle_time": {
             "baseline": _cycle_stats(issues_raw.get("pre_ai") or []),
-            "modern": _cycle_stats(modern_closed),
+            "modern": modern_stats,
         },
         "weekly": weekly,
         "net_8w": sum(w["net"] for w in weekly[-NET_WINDOW_WEEKS:]) if len(weekly) >= NET_WINDOW_WEEKS else None,
         "age_buckets": [{"label": label, "count": age_counts[label]} for label, _, _ in AGE_BUCKETS],
+        **({"work_item_aging": work_item_aging} if work_item_aging else {}),
         "stale": {"threshold_days": stale_days, "count": len(stale_items), "items": stale_items[:STALE_ITEM_LIMIT]},
-        "lifecycle_cfd": project_cfd or factory_cfd or (
+        "lifecycle_cfd": linear_cfd if is_linear else (project_cfd or factory_cfd or (
             _compute_lifecycle_cfd(lifecycle_issues, lifecycle_samples, repo, history_start)
             if flow_available else None
-        ),
+        )),
         **({"project_history_status": project_status} if project_status else {}),
-        "resolution": None if rest else _resolution_summary(modern_closed),
+        "resolution": None if (rest or is_linear) else _resolution_summary(modern_closed),
     }
 
 
